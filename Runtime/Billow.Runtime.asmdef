@@ -1,0 +1,9 @@
+{
+  "name": "Billow.Runtime",
+  "rootNamespace": "Billow",
+  "references": [
+    "Unity.RenderPipelines.Universal.Runtime",
+    "Unity.RenderPipelines.Core.Runtime"
+  ],
+  "autoReferenced": true
+}

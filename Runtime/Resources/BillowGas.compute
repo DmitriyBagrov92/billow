@@ -1,0 +1,649 @@
+// Billow — smoke as a gas on a grid.
+//
+// A box of air round the viewer (the "window"). The flow — velocity, pressure — lives on a grid of _Cell-sized cells;
+// the smoke itself is carried by that flow on a grid _Up times finer, so its billows are the simulation's own.
+// Only the part of the window where there is smoke (the "region", whole blocks of 8 flow cells) is computed.
+//
+// One step: carry the smoke (AdvectSmoke + Sharpen), carry the flow (Advect), add buoyancy and swirl (Curl, Forces),
+// make the flow incompressible (Divergence, Jacobi x N, Project), work out the light reaching each cell (Light).
+#pragma kernel AdvectSmoke
+#pragma kernel Sharpen
+#pragma kernel Advect
+#pragma kernel Curl
+#pragma kernel Forces
+#pragma kernel Divergence
+#pragma kernel Jacobi
+#pragma kernel Project
+#pragma kernel Light
+#pragma kernel Occupancy
+#pragma kernel Dilate
+#pragma kernel ClearSmoke
+#pragma kernel ClearFlow
+#pragma kernel ShiftSmoke
+#pragma kernel ShiftFlow
+#pragma kernel ShiftLight
+#pragma kernel ShiftOccupancy
+
+// ---- the grids
+int3 _Flow;            // cells of the flow grid in the window
+int3 _Smoke;           // cells of the smoke grid in the window (= _Flow * _Up)
+int _Up;
+float3 _Origin;        // world position of the window's min corner
+float _Cell;           // size of a flow cell, metres
+float _SmokeCell;
+int3 _RegionMin;       // the region, in flow cells: [min, max)
+int3 _RegionMax;
+float _Dt;
+float _Time;
+
+Texture3D<float4> _VelIn;
+RWTexture3D<float4> _VelOut;
+Texture3D<float4> _SmokeIn;       // r density, g temperature, b brightness of the smoke's colour x density, a its warmth x density
+RWTexture3D<float4> _SmokeOut;
+Texture3D<float4> _SmokeHat;      // the smoke after a first, plain advection
+Texture3D<float4> _CurlIn;
+RWTexture3D<float4> _CurlOut;
+Texture3D<float> _Solid;          // flow grid: 1 solid, 0.5 air with ground above it, 0 air under the open sky
+Texture3D<float> _PressureIn;
+RWTexture3D<float> _PressureOut;
+Texture3D<float> _DivIn;
+RWTexture3D<float> _DivOut;
+SamplerState sampler_linear_clamp;
+
+// ---- the physics
+float _HeatKeep, _VelKeep;
+float _Buoyancy, _Weight, _Vorticity;
+float3 _Wind;
+float _WindPull, _Gust, _Mix;
+float _NoiseSpeed, _NoiseScale, _EmitTurbulence;
+float _Cutoff;         // smoke thinner than this is gone (far below what can be seen)
+float _Haze, _HazeKeep; // smoke thinner than _Haze goes on thinning by itself, down to _HazeKeep a step at nothing
+float _StillMix;       // how much even still air stirs (m/s): thin smoke fades out in a closed room too
+Texture3D<float> _OccupancyIn;   // where there is smoke at all, or may be next step (a texel a metre, spread a metre wider)
+
+struct Source
+{
+    float3 pos;
+    float radius;
+    float3 vel;
+    float density;     // added at its centre this step
+    float heat;        // temperature it brings
+    float push;        // how far it sets the air's velocity to its own, 0..1
+    float radial;      // speed of a blast outwards from its centre
+    float brightness;  // of the smoke's own colour
+    float warmth;      // 0 neutral grey … 1 earth-brown
+    float3 pad;
+};
+StructuredBuffer<Source> _Sources;
+int _SourceCount;
+
+float3 FlowUVW(float3 flowCell) { return (flowCell + 0.5) / float3(_Flow); }
+float3 WorldOfFlow(int3 id) { return _Origin + (float3(id) + 0.5) * _Cell; }
+float3 WorldOfSmoke(int3 id) { return _Origin + (float3(id) + 0.5) * _SmokeCell; }
+bool InWindow(int3 p) { return all(p >= 0) && all(p < _Flow); }
+bool InRegion(int3 p) { return all(p >= _RegionMin) && all(p < _RegionMax); }
+int3 FlowCellOfSmoke(int3 id) { return clamp(id / _Up, 0, _Flow - 1); }
+
+float SolidAt(int3 p)
+{
+    if (!InWindow(p)) return 0.0;
+    return _Solid[p] > 0.75 ? 1.0 : 0.0;
+}
+
+// How open to the sky a flow cell is: 1 under the open sky, less under ground.
+float SkyAt(int3 p)
+{
+    if (!InWindow(p)) return 1.0;
+    return _Solid[p] < 0.25 ? 1.0 : 0.0;
+}
+
+float3 Hash3(float3 p)
+{
+    p = float3(dot(p, float3(127.1, 311.7, 74.7)), dot(p, float3(269.5, 183.3, 246.1)), dot(p, float3(113.5, 271.9, 124.6)));
+    return frac(sin(p) * 43758.5453) * 2.0 - 1.0;
+}
+
+float3 Noise3(float3 p)
+{
+    float3 i = floor(p), f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return lerp(lerp(lerp(Hash3(i), Hash3(i + float3(1, 0, 0)), f.x), lerp(Hash3(i + float3(0, 1, 0)), Hash3(i + float3(1, 1, 0)), f.x), f.y),
+                lerp(lerp(Hash3(i + float3(0, 0, 1)), Hash3(i + float3(1, 0, 1)), f.x), lerp(Hash3(i + float3(0, 1, 1)), Hash3(i + float3(1, 1, 1)), f.x), f.y), f.z);
+}
+
+// The wind at a place and time: slower near the ground, coming in gusts, veering a little.
+float3 WindAt(float3 p, float heightAboveWindow)
+{
+    float speed = length(_Wind);
+    if (speed < 1e-4) return 0;
+    float profile = saturate(0.35 + 0.65 * pow(saturate(heightAboveWindow / 6.0), 0.35));
+    float3 q = p * 0.11 - _Wind * (_Time * 0.6);
+    float3 n = Noise3(q) + 0.5 * Noise3(q * 2.3 + 17.0);
+    float gust = 1.0 + _Gust * n.x;
+    float3 across = normalize(cross(_Wind, float3(0, 1, 0)));
+    return (_Wind * gust + across * (speed * _Gust * 0.6 * n.z) + float3(0, speed * _Gust * 0.2 * n.y, 0)) * profile;
+}
+
+// Whether the flow is worked out at a flow cell: only within a metre or so of smoke. Elsewhere the air is simply the wind.
+bool Near(int3 p)
+{
+    return _OccupancyIn.SampleLevel(sampler_linear_clamp, FlowUVW(float3(p)), 0) > 0.0;
+}
+
+float3 VelAt(int3 p)
+{
+    if (!InRegion(p)) return 0;
+    return _VelIn[p].xyz;
+}
+
+// How fast the flow spreads out at a flow cell (1/s). Where air spreads, the smoke in it thins; where it gathers, it
+// thickens: without this the transport would multiply smoke wherever the flow is not perfectly incompressible.
+float Spread(int3 p)
+{
+    float3 c = VelAt(p);
+    float xr = SolidAt(p + int3(1, 0, 0)) > 0.5 ? -c.x : VelAt(p + int3(1, 0, 0)).x;
+    float xl = SolidAt(p - int3(1, 0, 0)) > 0.5 ? -c.x : VelAt(p - int3(1, 0, 0)).x;
+    float yu = SolidAt(p + int3(0, 1, 0)) > 0.5 ? -c.y : VelAt(p + int3(0, 1, 0)).y;
+    float yd = SolidAt(p - int3(0, 1, 0)) > 0.5 ? -c.y : VelAt(p - int3(0, 1, 0)).y;
+    float zf = SolidAt(p + int3(0, 0, 1)) > 0.5 ? -c.z : VelAt(p + int3(0, 0, 1)).z;
+    float zb = SolidAt(p - int3(0, 0, 1)) > 0.5 ? -c.z : VelAt(p - int3(0, 0, 1)).z;
+    return (xr - xl + yu - yd + zf - zb) / (2.0 * _Cell);
+}
+
+// What carries the smoke: the flow, plus a little turbulence finer than the grid resolves (more where the air moves faster).
+float3 Carry(float3 p, float3 v)
+{
+    return v + Noise3(p * _NoiseScale + float3(0, -_Time * 0.6, _Time * 0.37)) * (_NoiseSpeed * saturate(length(v) * 0.5 + 0.15));
+}
+
+// A source's ragged gusting: its smoke comes in puffs and its jet is torn, not smooth.
+void Ragged(float3 p, int i, out float3 gust, out float puff)
+{
+    gust = Noise3(p * 5.0 + float3(_Time * 7.0, _Time * 5.3, -_Time * 6.1)) + 0.6 * Noise3(p * 13.0 - _Time * 11.0);
+    puff = 0.55 + 0.9 * saturate(Noise3(float3(_Time * 3.1, i * 7.7, 0.0) + p * 1.5).x * 0.5 + 0.5);
+}
+
+// ---------------------------------------------------------------- the smoke
+
+[numthreads(8, 8, 8)]
+void AdvectSmoke(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = int3(tid) + _RegionMin * _Up;
+    int3 flow = FlowCellOfSmoke(id);
+    if (SolidAt(flow) > 0.5)
+    {
+        _SmokeOut[id] = 0;
+        return;
+    }
+
+    float3 uvw = (float3(id) + 0.5) / float3(_Smoke);
+    // No smoke within a metre and no source: this is clean air, and stays so this step.
+    if (_OccupancyIn.SampleLevel(sampler_linear_clamp, uvw, 0) <= 0.0)
+    {
+        _SmokeOut[id] = 0;
+        return;
+    }
+
+    float3 p = WorldOfSmoke(id);
+    float3 v = _VelIn.SampleLevel(sampler_linear_clamp, uvw, 0).xyz;
+    float3 back = uvw - Carry(p, v) * _Dt / (_Cell * float3(_Flow));
+    float4 smoke = _SmokeIn.SampleLevel(sampler_linear_clamp, back, 0);
+
+    // Smoke thins because moving air mixes it with the cleaner air round it (the faster the air, the more; even still
+    // air stirs a little), not on a timer. One more reading, a cell away in a direction that changes every step.
+    if (_Mix > 0.0)
+    {
+        float3 aside = normalize(Hash3(p * 7.3 + _Time * 13.0) + 1e-3) / float3(_Smoke);
+        float4 around = _SmokeIn.SampleLevel(sampler_linear_clamp, back + aside, 0);
+        float rate = saturate(_Mix * (_StillMix + min(length(v), 6.0)) * _Dt / (_SmokeCell * _Cell) * 0.03);
+        smoke = lerp(smoke, around, rate);
+    }
+
+    float thin = clamp(1.0 - _Dt * _DivIn[flow], 0.85, 1.1);
+    // A haze too thin to see goes on thinning by itself: it has mixed away (and is not worth carrying about).
+    if (smoke.r < _Haze) thin *= lerp(_HazeKeep, 1.0, smoke.r / _Haze);
+    smoke.rba *= thin;
+    smoke.g *= _HeatKeep;
+
+    // What reaches the side of the window has left.
+    int3 edge = min(id, _Smoke - 1 - id);
+    float border = saturate(1.0 - min(edge.x, edge.z) / (4.0 * _Up));
+    smoke.rba *= 1.0 - 0.5 * border;
+
+    for (int i = 0; i < _SourceCount; i++)
+    {
+        Source e = _Sources[i];
+        if (e.density <= 0.0) continue;
+        float3 d = p - e.pos;
+        float r = length(d) / e.radius;
+        if (r >= 1.0) continue;
+        float w = 1.0 - r * r;
+        float3 gust;
+        float puff;
+        Ragged(p, i, gust, puff);
+        float added = e.density * w * puff;
+        smoke.r += added;
+        smoke.b += added * e.brightness;
+        smoke.a += added * e.warmth;
+        smoke.g = max(smoke.g, e.heat * w * (0.7 + 0.6 * abs(gust.y)));
+    }
+
+    if (smoke.r < _Cutoff) smoke = 0;
+    _SmokeOut[id] = smoke;
+}
+
+// MacCormack correction: advect back again from where the smoke went and add half of what the round trip lost.
+// It keeps edges and wisps the plain scheme smears away.
+[numthreads(8, 8, 8)]
+void Sharpen(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = int3(tid) + _RegionMin * _Up;
+    float4 hat = _SmokeHat[id];
+    int3 flow = FlowCellOfSmoke(id);
+    if (SolidAt(flow) > 0.5)
+    {
+        _SmokeOut[id] = 0;
+        return;
+    }
+
+    float4 was = _SmokeIn[id];
+    if (hat.r <= 0.0 && was.r <= 0.0)
+    {
+        _SmokeOut[id] = 0;
+        return;
+    }
+
+    float3 uvw = (float3(id) + 0.5) / float3(_Smoke);
+    // the same carrier as the first pass, or the round trip invents smoke
+    float3 v = Carry(WorldOfSmoke(id), _VelIn.SampleLevel(sampler_linear_clamp, uvw, 0).xyz);
+    float3 shift = v * _Dt / (_Cell * float3(_Flow));
+    float4 round = _SmokeHat.SampleLevel(sampler_linear_clamp, uvw + shift, 0);
+    float thin = clamp(1.0 - _Dt * _DivIn[flow], 0.85, 1.1);
+    float4 sharp = hat + 0.5 * (was * float4(thin, _HeatKeep, thin, thin) - round);
+
+    // limits: the smallest and largest of the eight cells the smoke came from
+    float3 at = (uvw - shift) * float3(_Smoke) - 0.5;
+    int3 b = int3(floor(at));
+    float4 lo = 1e9, hi = -1e9;
+    for (int k = 0; k < 8; k++)
+    {
+        float4 c = _SmokeIn[clamp(b + int3(k & 1, (k >> 1) & 1, (k >> 2) & 1), 0, _Smoke - 1)];
+        lo = min(lo, c);
+        hi = max(hi, c);
+    }
+
+    // Where the correction would go past what was there, drop it (clamping it instead slowly invents smoke at every edge).
+    if (sharp.r < lo.r || sharp.r > hi.r) sharp = hat;
+    sharp = max(sharp, 0.0);
+    sharp.b = min(sharp.b, sharp.r * 2.0);
+    sharp.a = min(sharp.a, sharp.r);
+    if (sharp.r < _Cutoff) sharp = 0;
+    _SmokeOut[id] = sharp;
+}
+
+// ---------------------------------------------------------------- the flow
+
+[numthreads(8, 8, 8)]
+void Advect(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = int3(tid) + _RegionMin;
+    if (SolidAt(id) > 0.5)
+    {
+        _VelOut[id] = 0;
+        return;
+    }
+
+    if (!Near(id))
+    {
+        _VelOut[id] = float4(WindAt(WorldOfFlow(id), 6.0) * SkyAt(id), 0);
+        return;
+    }
+
+    float3 uvw = FlowUVW(float3(id));
+    float3 v = _VelIn[id].xyz;
+    float3 back = uvw - v * _Dt / (_Cell * float3(_Flow));
+    float4 vel = _VelIn.SampleLevel(sampler_linear_clamp, back, 0);
+    float3 p = WorldOfFlow(id);
+
+    // Still air brakes what moves through it — relative to the wind, which is the air itself moving. The wind holds at
+    // the edge of the region and pulls on the air inside wherever it is open to the sky; the pressure solve bends it
+    // round what stands in its way.
+    float sky = SkyAt(id);
+    float3 wind = WindAt(p, 6.0) * sky;
+    int3 edge = min(id - _RegionMin, _RegionMax - 1 - id);
+    float border = saturate(1.0 - min(edge.x, min(edge.y, edge.z)) / 3.0);
+    vel.xyz = wind + (vel.xyz - wind) * _VelKeep;
+    vel.xyz = lerp(vel.xyz, wind, max(border, _WindPull * _Dt * sky));
+
+    for (int i = 0; i < _SourceCount; i++)
+    {
+        Source e = _Sources[i];
+        float3 d = p - e.pos;
+        float r = length(d) / max(e.radius, _Cell * 0.9);
+        if (r >= 1.0) continue;
+        float w = 1.0 - r * r;
+        if (e.density > 0.0)
+        {
+            float3 gust;
+            float puff;
+            Ragged(p, i, gust, puff);
+            vel.xyz = lerp(vel.xyz, e.vel * (0.6 + 0.8 * puff) + gust * (length(e.vel) * _EmitTurbulence), saturate(e.push * w));
+        }
+        else
+        {
+            vel.xyz = lerp(vel.xyz, e.vel, saturate(e.push * w)); // a moving body: the air next to it moves with it
+        }
+
+        if (e.radial != 0.0) vel.xyz += normalize(d + 1e-4) * (e.radial * w); // a blast throws the air outwards
+    }
+
+    _VelOut[id] = vel;
+}
+
+[numthreads(8, 8, 8)]
+void Curl(uint3 tid : SV_DispatchThreadID)
+{
+    int3 p = int3(tid) + _RegionMin;
+    if (!Near(p))
+    {
+        _CurlOut[p] = 0;
+        return;
+    }
+
+    float3 xr = VelAt(p + int3(1, 0, 0)), xl = VelAt(p - int3(1, 0, 0));
+    float3 yu = VelAt(p + int3(0, 1, 0)), yd = VelAt(p - int3(0, 1, 0));
+    float3 zf = VelAt(p + int3(0, 0, 1)), zb = VelAt(p - int3(0, 0, 1));
+    float3 curl = float3((yu.z - yd.z) - (zf.y - zb.y), (zf.x - zb.x) - (xr.z - xl.z), (xr.y - xl.y) - (yu.x - yd.x)) / (2.0 * _Cell);
+    _CurlOut[p] = float4(curl, length(curl));
+}
+
+float CurlMag(int3 p)
+{
+    if (!InRegion(p)) return 0;
+    return _CurlIn[p].w;
+}
+
+[numthreads(8, 8, 8)]
+void Forces(uint3 tid : SV_DispatchThreadID)
+{
+    int3 p = int3(tid) + _RegionMin;
+    float4 vel = _VelIn[p];
+    if (SolidAt(p) > 0.5)
+    {
+        _VelOut[p] = 0;
+        return;
+    }
+
+    if (!Near(p))
+    {
+        _VelOut[p] = vel;
+        return;
+    }
+
+    // Hot smoke rises, thick cold smoke sinks. (The smoke is read between its own cells, at this flow cell's centre.)
+    float4 smoke = _SmokeIn.SampleLevel(sampler_linear_clamp, FlowUVW(float3(p)), 0);
+    vel.y += (_Buoyancy * smoke.g - _Weight * min(smoke.r, 3.0)) * min(1.0, smoke.r * 4.0) * _Dt;
+
+    // Vorticity confinement: put back the swirl the grid smears out.
+    float3 grad = float3(CurlMag(p + int3(1, 0, 0)) - CurlMag(p - int3(1, 0, 0)), CurlMag(p + int3(0, 1, 0)) - CurlMag(p - int3(0, 1, 0)),
+                         CurlMag(p + int3(0, 0, 1)) - CurlMag(p - int3(0, 0, 1)));
+    float len = length(grad);
+    if (len > 1e-5) vel.xyz += cross(grad / len, _CurlIn[p].xyz) * (_Vorticity * _Cell * _Dt);
+
+    // Keep the solve sane: no faster than a gale, and never not-a-number.
+    float speed = length(vel.xyz);
+    if (!(speed < 1e6)) vel = 0;
+    else if (speed > 22.0) vel.xyz *= 22.0 / speed;
+    _VelOut[p] = vel;
+}
+
+[numthreads(8, 8, 8)]
+void Divergence(uint3 tid : SV_DispatchThreadID)
+{
+    int3 p = int3(tid) + _RegionMin;
+    _DivOut[p] = Near(p) ? Spread(p) : 0.0;
+}
+
+float PressureAt(int3 p, float centre)
+{
+    if (!InRegion(p)) return 0.0;             // open air
+    if (SolidAt(p) > 0.5) return centre;      // a wall: no flow through it
+    return _PressureIn[p];
+}
+
+[numthreads(8, 8, 8)]
+void Jacobi(uint3 tid : SV_DispatchThreadID)
+{
+    int3 p = int3(tid) + _RegionMin;
+    if (!Near(p))
+    {
+        _PressureOut[p] = 0; // open air
+        return;
+    }
+
+    float c = _PressureIn[p];
+    float sum = PressureAt(p + int3(1, 0, 0), c) + PressureAt(p - int3(1, 0, 0), c) + PressureAt(p + int3(0, 1, 0), c) + PressureAt(p - int3(0, 1, 0), c)
+              + PressureAt(p + int3(0, 0, 1), c) + PressureAt(p - int3(0, 0, 1), c);
+    _PressureOut[p] = (sum - _DivIn[p] * _Cell * _Cell) / 6.0;
+}
+
+[numthreads(8, 8, 8)]
+void Project(uint3 tid : SV_DispatchThreadID)
+{
+    int3 p = int3(tid) + _RegionMin;
+    if (SolidAt(p) > 0.5)
+    {
+        _VelOut[p] = 0;
+        return;
+    }
+
+    if (!Near(p))
+    {
+        _VelOut[p] = _VelIn[p];
+        return;
+    }
+
+    float c = _PressureIn[p];
+    float3 grad = float3(PressureAt(p + int3(1, 0, 0), c) - PressureAt(p - int3(1, 0, 0), c), PressureAt(p + int3(0, 1, 0), c) - PressureAt(p - int3(0, 1, 0), c),
+                         PressureAt(p + int3(0, 0, 1), c) - PressureAt(p - int3(0, 0, 1), c)) / (2.0 * _Cell);
+    float4 vel = _VelIn[p];
+    vel.xyz -= grad;
+    // No flow into walls.
+    if (SolidAt(p - int3(0, 1, 0)) > 0.5) vel.y = max(vel.y, 0.0);
+    if (SolidAt(p + int3(0, 1, 0)) > 0.5) vel.y = min(vel.y, 0.0);
+    if (SolidAt(p - int3(1, 0, 0)) > 0.5) vel.x = max(vel.x, 0.0);
+    if (SolidAt(p + int3(1, 0, 0)) > 0.5) vel.x = min(vel.x, 0.0);
+    if (SolidAt(p - int3(0, 0, 1)) > 0.5) vel.z = max(vel.z, 0.0);
+    if (SolidAt(p + int3(0, 0, 1)) > 0.5) vel.z = min(vel.z, 0.0);
+    _VelOut[p] = vel;
+}
+
+// ---------------------------------------------------------------- the light reaching each flow cell
+
+RWTexture3D<float4> _LightOut;   // rgb: lamps + sky, a: how much sun gets through; a texel two flow cells (light is smooth)
+float3 _SunDir;                  // towards the sun
+float _Extinction;
+float3 _Ambient;
+float3 _CameraPos;
+float _Phase;                    // forward scattering, 0..0.9
+
+struct Lamp
+{
+    float3 pos;
+    float range;
+    float3 colour;
+    float cone;      // cos of half angle; -1 = point light
+    float3 dir;
+    float pad;
+};
+StructuredBuffer<Lamp> _Lamps;
+int _LampCount;
+
+// Smoke and ground at a world point: x the smoke's density, y 1 inside the ground.
+float2 Matter(float3 world)
+{
+    float3 uvw = (world - _Origin) / (_Cell * float3(_Flow));
+    if (any(uvw < 0.0) || any(uvw > 1.0)) return 0.0;
+    return float2(_SmokeIn.SampleLevel(sampler_linear_clamp, uvw, 0).r, SolidAt(int3(uvw * float3(_Flow))));
+}
+
+// Light dies quickly inside smoke: a dark, strongly shaded body — with a little that scatters deeper.
+float Through(float depth) { return 0.7 * exp(-depth) + 0.3 * exp(-depth * 0.22); }
+
+float HG(float c, float g)
+{
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * 3.14159 * pow(max(1e-3, 1.0 + g2 - 2.0 * g * c), 1.5));
+}
+
+[numthreads(4, 4, 4)]
+void Light(uint3 tid : SV_DispatchThreadID)
+{
+    int3 cell = int3(tid) + _RegionMin / 2;
+    int3 id = cell * 2;                                  // the flow cell at its corner (for sky and ground)
+    float3 p = _Origin + (float3(cell) + 0.5) * (_Cell * 2.0);
+    float step = _SmokeCell * 2.0;
+
+    // No smoke within a metre of here: nothing will read this cell's light.
+    if (_OccupancyIn.SampleLevel(sampler_linear_clamp, (float3(cell) + 0.5) * 2.0 / float3(_Flow), 0) <= 0.0)
+    {
+        _LightOut[cell] = float4(_Ambient, 1.0);
+        return;
+    }
+
+    // The sun: through the smoke towards it, and not at all through the ground.
+    float depth = 0.0;
+    float blocked = SkyAt(id) > 0.5 ? 0.0 : 1.0; // ground overhead: no sun (a low sun through a cave mouth is not modelled)
+    for (int i = 1; i <= 10 && blocked < 0.5; i++)
+    {
+        float reach = step * 1.4;
+        float2 m = Matter(p + _SunDir * (reach * (i - 0.5)));
+        depth += m.x * _Extinction * reach;
+        blocked = max(blocked, m.y);
+    }
+
+    float sun = blocked > 0.5 ? 0.0 : Through(depth);
+
+    // The sky, through the smoke above; under ground only what the game says is left of it.
+    float up = 0.0;
+    for (int k = 1; k <= 6; k++) up += Matter(p + float3(0, 1, 0) * (step * (k - 0.5))).x * _Extinction * step;
+    float3 light = _Ambient * (0.25 + 0.75 * Through(up));
+
+    float3 toEye = normalize(_CameraPos - p);
+    for (int l = 0; l < _LampCount; l++)
+    {
+        Lamp lamp = _Lamps[l];
+        float3 to = lamp.pos - p;
+        float dist = length(to);
+        if (dist > lamp.range) continue;
+        float3 dir = to / max(dist, 1e-3);
+        // A lamp's beam has a soft edge, and some of its light spills all round it.
+        float cone = lamp.cone > -0.5 ? 0.06 + 0.94 * smoothstep(lamp.cone - 0.25, lerp(lamp.cone, 1.0, 0.6), dot(-dir, lamp.dir)) : 1.0;
+        float d = 0.0;
+        float wall = 0.0;
+        float s = dist / 6.0;
+        for (int m = 0; m < 6; m++)
+        {
+            float2 matter = Matter(p + dir * (s * (m + 0.5)));
+            d += matter.x * _Extinction * s;
+            wall = max(wall, matter.y);
+        }
+
+        if (wall > 0.5) continue;
+        float fall = saturate(1.0 - dist / lamp.range);
+        float atten = fall * fall / (1.0 + dist * dist * 0.35);
+        // Looking towards a lamp through smoke, the smoke glows: forward scattering.
+        float phase = lerp(1.0, HG(dot(-dir, toEye), _Phase) * 4.0 * 3.14159, 0.8);
+        light += lamp.colour * (atten * cone * Through(d) * phase);
+    }
+
+    _LightOut[cell] = float4(light, sun);
+}
+
+// ---------------------------------------------------------------- housekeeping
+
+RWTexture3D<float> _OccupancyOut;   // one texel a metre (4 flow cells): the thickest smoke in it
+
+[numthreads(4, 4, 4)]
+void Occupancy(uint3 cell : SV_DispatchThreadID)
+{
+    int span = 4 * _Up;
+    int3 base = int3(cell) * span;
+    float most = 0.0;
+    // every other smoke cell is enough: smoke thinner than a cell does not last
+    for (int z = 0; z < span; z += 2)
+        for (int y = 0; y < span; y += 2)
+            for (int x = 0; x < span; x += 2)
+                most = max(most, _SmokeIn[base + int3(x, y, z)].r);
+    _OccupancyOut[cell] = most;
+}
+
+// Where there is smoke, or may be within a step: every texel takes the thickest of itself and its 26 neighbours
+// (smoke moves, and a source may open up anywhere), and what a source of this step will fill is marked too.
+[numthreads(4, 4, 4)]
+void Dilate(uint3 cell : SV_DispatchThreadID)
+{
+    int3 c = int3(cell);
+    int3 hi = _Flow / 4 - 1;
+    float most = 0.0;
+    for (int z = -1; z <= 1; z++)
+        for (int y = -1; y <= 1; y++)
+            for (int x = -1; x <= 1; x++)
+                most = max(most, _OccupancyIn[clamp(c + int3(x, y, z), 0, hi)]);
+    float3 p = _Origin + (float3(c) + 0.5) * (_Cell * 4.0);
+    for (int i = 0; i < _SourceCount; i++)
+    {
+        Source e = _Sources[i];
+        if (e.density > 0.0 && distance(p, e.pos) < e.radius + _Cell * 6.0) most = max(most, 1.0);
+    }
+
+    _OccupancyOut[cell] = most;
+}
+
+[numthreads(8, 8, 8)]
+void ClearSmoke(uint3 id : SV_DispatchThreadID)
+{
+    _SmokeOut[id] = 0;
+}
+
+[numthreads(8, 8, 8)]
+void ClearFlow(uint3 id : SV_DispatchThreadID)
+{
+    _VelOut[id] = 0;
+    _PressureOut[id] = 0;
+}
+
+int3 _Shift; // the window has moved by this many cells of the grid being shifted
+
+[numthreads(8, 8, 8)]
+void ShiftSmoke(uint3 id : SV_DispatchThreadID)
+{
+    int3 from = int3(id) + _Shift;
+    _SmokeOut[id] = all(from >= 0) && all(from < _Smoke) ? _SmokeIn[from] : 0;
+}
+
+[numthreads(8, 8, 8)]
+void ShiftFlow(uint3 id : SV_DispatchThreadID)
+{
+    int3 from = int3(id) + _Shift;
+    _VelOut[id] = all(from >= 0) && all(from < _Flow) ? _VelIn[from] : 0;
+    _PressureOut[id] = 0;
+}
+
+Texture3D<float4> _LightIn;
+
+[numthreads(4, 4, 4)]
+void ShiftLight(uint3 id : SV_DispatchThreadID)
+{
+    int3 from = int3(id) + _Shift;
+    _LightOut[id] = all(from >= 0) && all(from < _Flow / 2) ? _LightIn[from] : 0;
+}
+
+[numthreads(4, 4, 4)]
+void ShiftOccupancy(uint3 id : SV_DispatchThreadID)
+{
+    int3 size = _Flow / 4;
+    if (any(int3(id) >= size)) return;
+    int3 from = int3(id) + _Shift;
+    _OccupancyOut[id] = all(from >= 0) && all(from < size) ? _OccupancyIn[from] : 0;
+}

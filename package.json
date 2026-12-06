@@ -1,0 +1,15 @@
+{
+  "name": "dev.billow.smoke",
+  "version": "0.2.0",
+  "displayName": "Billow — smoke as a gas",
+  "description": "Real-time smoke for Unity (URP): a gas simulated on a grid round the viewer — it rolls along the ground, fills pits, rises when hot, is carried and thinned by the wind, pushed by bodies and blasts — drawn by marching rays through it, lit and self-shadowed by the sun and lamps. Costs nothing while there is no smoke.",
+  "unity": "6000.0",
+  "license": "MIT",
+  "documentationUrl": "https://github.com/DmitriyBagrov92/billow#readme",
+  "changelogUrl": "https://github.com/DmitriyBagrov92/billow/blob/main/CHANGELOG.md",
+  "licensesUrl": "https://github.com/DmitriyBagrov92/billow/blob/main/LICENSE.md",
+  "keywords": ["smoke", "fluid", "gas", "simulation", "volumetric", "vfx", "urp"],
+  "dependencies": {
+    "com.unity.render-pipelines.universal": "17.0.0"
+  }
+}
