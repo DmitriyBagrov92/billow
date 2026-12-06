@@ -13,6 +13,14 @@ through it.
 
 MIT licence. Unity 6 (6000.0+), URP 17, compute shaders (tested on Metal).
 
+| | |
+|---|---|
+| ![Cold smoke lying in a pit](Documentation~/images/pit.png) | Cold smoke let off on the floor of a pit: it spreads over the floor, stops at the walls and stays below the rim. The sun lights one side of each billow and the smoke shades itself. |
+| ![Hot smoke rising, bent by the wind](Documentation~/images/plume.png) | Hot smoke from a source on the ground: it climbs on its own heat and a light wind leans it over and carries it off. |
+| ![Smoke at night in the beams of two lamps](Documentation~/images/night.png) | Night, two spot lamps low over the ground shining into smoke thrown from two points: the lamps light it through the smoke itself — bright where the beams enter, dark behind. |
+
+(The package itself in a bare test scene — a slab of ground, a sun or two lamps. Nothing is drawn in afterwards.)
+
 ## Install
 
 Package Manager → *Add package from git URL*:
