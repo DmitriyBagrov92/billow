@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.1
+
+The gas shader compiles without warnings on Metal. Unity printed about thirty of them each time it compiled
+`BillowGas.compute` for Metal (in the Editor, every Play session): "use of potentially uninitialized variable" for the
+lookups (`SolidAt`, `SkyAt`, `VelAt`, `CurlMag`, `PressureAt`, `WindAt`, `Matter`) and "integer divides may be much
+slower".
+
+- The lookups read a clamped cell and then choose, one way out of each, instead of returning early before the read
+  (the compiler could not see that every path set the result). What they return is unchanged.
+- Integer divisions of texel coordinates are unsigned (`id / _Up`) or shifts (`_Flow / 4`, `_Flow / 2`, `_RegionMin / 2`).
+- Speed: the same (a smoke bench of blasts, GPU median 25.4–25.7 ms against 25.7–25.8 ms before).
+
 ## 0.2.0
 
 Smoke as a gas: a grid simulation round the viewer (flow in 25 cm cells, smoke in 12.5 cm cells), solids from the

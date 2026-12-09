@@ -82,19 +82,22 @@ float3 WorldOfFlow(int3 id) { return _Origin + (float3(id) + 0.5) * _Cell; }
 float3 WorldOfSmoke(int3 id) { return _Origin + (float3(id) + 0.5) * _SmokeCell; }
 bool InWindow(int3 p) { return all(p >= 0) && all(p < _Flow); }
 bool InRegion(int3 p) { return all(p >= _RegionMin) && all(p < _RegionMax); }
-int3 FlowCellOfSmoke(int3 id) { return clamp(id / _Up, 0, _Flow - 1); }
+// (Unsigned division: texel ids are never negative, and the shader compiler warns of a slow signed divide.)
+int3 FlowCellOfSmoke(int3 id) { return clamp(int3(uint3(id) / uint(_Up)), 0, _Flow - 1); }
 
+// These lookups read a clamped cell and then choose: one way out of each (an early return before the read left the
+// shader compiler — Metal's — unsure every path set the result, and every kernel using them warned of it).
 float SolidAt(int3 p)
 {
-    if (!InWindow(p)) return 0.0;
-    return _Solid[p] > 0.75 ? 1.0 : 0.0;
+    float solid = _Solid[clamp(p, 0, _Flow - 1)] > 0.75 ? 1.0 : 0.0;
+    return InWindow(p) ? solid : 0.0;
 }
 
 // How open to the sky a flow cell is: 1 under the open sky, less under ground.
 float SkyAt(int3 p)
 {
-    if (!InWindow(p)) return 1.0;
-    return _Solid[p] < 0.25 ? 1.0 : 0.0;
+    float open = _Solid[clamp(p, 0, _Flow - 1)] < 0.25 ? 1.0 : 0.0;
+    return InWindow(p) ? open : 1.0;
 }
 
 float3 Hash3(float3 p)
@@ -115,13 +118,13 @@ float3 Noise3(float3 p)
 float3 WindAt(float3 p, float heightAboveWindow)
 {
     float speed = length(_Wind);
-    if (speed < 1e-4) return 0;
     float profile = saturate(0.35 + 0.65 * pow(saturate(heightAboveWindow / 6.0), 0.35));
     float3 q = p * 0.11 - _Wind * (_Time * 0.6);
     float3 n = Noise3(q) + 0.5 * Noise3(q * 2.3 + 17.0);
     float gust = 1.0 + _Gust * n.x;
     float3 across = normalize(cross(_Wind, float3(0, 1, 0)));
-    return (_Wind * gust + across * (speed * _Gust * 0.6 * n.z) + float3(0, speed * _Gust * 0.2 * n.y, 0)) * profile;
+    float3 wind = (_Wind * gust + across * (speed * _Gust * 0.6 * n.z) + float3(0, speed * _Gust * 0.2 * n.y, 0)) * profile;
+    return speed < 1e-4 ? 0 : wind; // still air (the cross product of no wind is no direction: chosen away, not used)
 }
 
 // Whether the flow is worked out at a flow cell: only within a metre or so of smoke. Elsewhere the air is simply the wind.
@@ -132,8 +135,8 @@ bool Near(int3 p)
 
 float3 VelAt(int3 p)
 {
-    if (!InRegion(p)) return 0;
-    return _VelIn[p].xyz;
+    float3 v = _VelIn[clamp(p, _RegionMin, _RegionMax - 1)].xyz;
+    return InRegion(p) ? v : 0;
 }
 
 // How fast the flow spreads out at a flow cell (1/s). Where air spreads, the smoke in it thins; where it gathers, it
@@ -359,8 +362,8 @@ void Curl(uint3 tid : SV_DispatchThreadID)
 
 float CurlMag(int3 p)
 {
-    if (!InRegion(p)) return 0;
-    return _CurlIn[p].w;
+    float m = _CurlIn[clamp(p, _RegionMin, _RegionMax - 1)].w;
+    return InRegion(p) ? m : 0;
 }
 
 [numthreads(8, 8, 8)]
@@ -406,9 +409,9 @@ void Divergence(uint3 tid : SV_DispatchThreadID)
 
 float PressureAt(int3 p, float centre)
 {
-    if (!InRegion(p)) return 0.0;             // open air
-    if (SolidAt(p) > 0.5) return centre;      // a wall: no flow through it
-    return _PressureIn[p];
+    float pressure = _PressureIn[clamp(p, _RegionMin, _RegionMax - 1)];
+    pressure = SolidAt(p) > 0.5 ? centre : pressure; // a wall: no flow through it
+    return InRegion(p) ? pressure : 0.0;            // outside: open air
 }
 
 [numthreads(8, 8, 8)]
@@ -483,8 +486,8 @@ int _LampCount;
 float2 Matter(float3 world)
 {
     float3 uvw = (world - _Origin) / (_Cell * float3(_Flow));
-    if (any(uvw < 0.0) || any(uvw > 1.0)) return 0.0;
-    return float2(_SmokeIn.SampleLevel(sampler_linear_clamp, uvw, 0).r, SolidAt(int3(uvw * float3(_Flow))));
+    float2 m = float2(_SmokeIn.SampleLevel(sampler_linear_clamp, saturate(uvw), 0).r, SolidAt(int3(saturate(uvw) * float3(_Flow))));
+    return any(uvw < 0.0) || any(uvw > 1.0) ? 0.0 : m;
 }
 
 // Light dies quickly inside smoke: a dark, strongly shaded body — with a little that scatters deeper.
@@ -499,7 +502,7 @@ float HG(float c, float g)
 [numthreads(4, 4, 4)]
 void Light(uint3 tid : SV_DispatchThreadID)
 {
-    int3 cell = int3(tid) + _RegionMin / 2;
+    int3 cell = int3(tid) + (_RegionMin >> 1); // (a shift: the region starts at no negative cell)
     int3 id = cell * 2;                                  // the flow cell at its corner (for sky and ground)
     float3 p = _Origin + (float3(cell) + 0.5) * (_Cell * 2.0);
     float step = _SmokeCell * 2.0;
@@ -584,7 +587,7 @@ void Occupancy(uint3 cell : SV_DispatchThreadID)
 void Dilate(uint3 cell : SV_DispatchThreadID)
 {
     int3 c = int3(cell);
-    int3 hi = _Flow / 4 - 1;
+    int3 hi = (_Flow >> 2) - 1;
     float most = 0.0;
     for (int z = -1; z <= 1; z++)
         for (int y = -1; y <= 1; y++)
@@ -636,13 +639,13 @@ Texture3D<float4> _LightIn;
 void ShiftLight(uint3 id : SV_DispatchThreadID)
 {
     int3 from = int3(id) + _Shift;
-    _LightOut[id] = all(from >= 0) && all(from < _Flow / 2) ? _LightIn[from] : 0;
+    _LightOut[id] = all(from >= 0) && all(from < (_Flow >> 1)) ? _LightIn[from] : 0;
 }
 
 [numthreads(4, 4, 4)]
 void ShiftOccupancy(uint3 id : SV_DispatchThreadID)
 {
-    int3 size = _Flow / 4;
+    int3 size = _Flow >> 2;
     if (any(int3(id) >= size)) return;
     int3 from = int3(id) + _Shift;
     _OccupancyOut[id] = all(from >= 0) && all(from < size) ? _OccupancyIn[from] : 0;
