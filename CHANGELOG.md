@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2
+
+- **Its own test pyramid, run on every push** (`.github/workflows/test.yml`, a self-hosted Mac, `.github/run-tests.sh`;
+  never on pull requests). 44 tests, no change to the package's code.
+
 ## 0.2.1
 
 The gas shader compiles without warnings on Metal. Unity printed about thirty of them each time it compiled
