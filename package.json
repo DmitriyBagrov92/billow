@@ -1,8 +1,8 @@
 {
   "name": "dev.billow.smoke",
-  "version": "0.2.2",
-  "displayName": "Billow — smoke as a gas",
-  "description": "Real-time smoke for Unity (URP): a gas simulated on a grid round the viewer — it rolls along the ground, fills pits, rises when hot, is carried and thinned by the wind, pushed by bodies and blasts — drawn by marching rays through it, lit and self-shadowed by the sun and lamps. Costs nothing while there is no smoke.",
+  "version": "0.3.0",
+  "displayName": "Billow — smoke as a gas, and clouds",
+  "description": "Real-time smoke for Unity (URP): a gas simulated on a grid round the viewer — it rolls along the ground, fills pits, rises when hot, is carried and thinned by the wind, pushed by bodies and blasts — drawn by marching rays through it, lit and self-shadowed by the sun and lamps. Costs nothing while there is no smoke. Clouds: a ray-marched layer that forms and dissolves with the weather, lit by the sun and sky, shading the ground through the sun's cookie.",
   "unity": "6000.0",
   "license": "MIT",
   "documentationUrl": "https://github.com/DmitriyBagrov92/billow#readme",
@@ -14,6 +14,8 @@
     "gas",
     "simulation",
     "volumetric",
+    "clouds",
+    "sky",
     "vfx",
     "urp"
   ],

@@ -81,6 +81,41 @@ SmokeVolume.Solids = new MyGround();
 It is asked again whenever `Version` changes or the window moves (at most four times a second), for a box of
 `size` cells of `cell` metres — a Burst job fills the default 96 × 48 × 96 in a fraction of a millisecond.
 
+## Clouds
+
+A layer of cloud a few kilometres up, drawn by marching rays through it — the same way as the smoke.
+
+| | |
+|---|---|
+| ![Fair-weather cumulus at mid-morning](Documentation~/images/clouds-day.png) | Fair-weather cumulus at mid-morning (`Cover` 0.32): white where the sun reaches them, grey underneath, thinning into wisps at their edges; far ones sink into the haze over the curved horizon. |
+| ![Clouds at sunset](Documentation~/images/clouds-sunset.png) | The same sky at sunset: the low sun lights them orange from below and behind. |
+
+(In the game it was written for — the sky and the city are the game's.)
+
+```csharp
+var clouds = gameObject.AddComponent<BillowClouds>();
+clouds.Cover = 0.35f;              // 0 clear … 1 a closed sky
+clouds.Storm = 0f;                 // 1: towering, dark storm cloud
+clouds.Wind = new Vector2(8f, 3f); // m/s at the clouds' height
+clouds.Ground = 0f;                // the world height the layer is measured from
+clouds.Flash(position, 1f);        // lightning inside a cloud
+```
+
+Add **Billow Clouds Feature** to the URP renderer. The clouds are lit by `RenderSettings.sun` and the scene's ambient
+probe — move the sun, and they follow. Their shadow goes onto the ground through the sun's cookie (`SunCookie`, on by
+default; your shaders need the `_LIGHT_COOKIES` keyword, URP's own Lit has it). `Occluder` puts a body high in the sky
+(a station, a moon) into that shadow too; `CompositeDistance` lets the clouds cover things in the sky that are nearer
+than the clouds themselves.
+
+- **Where and what kind**: a weather map 90 km across, carried by the wind and drifting in time (`Evolve`), so
+  clouds form and dissolve as they go; `Cover` thins or closes it, `Storm` makes them tall and dark.
+- **Shape**: two tiling noises made on the GPU once — Perlin-Worley billows and finer Worley wisps that erode the
+  edges — over a profile for each kind of cloud.
+- **Light**: four steps toward the sun from every step through cloud, with light scattered many times inside
+  (bright tops, grey bases, never black), forward glow round the sun, the sky's light from above.
+- **Cost**: marched at a third of the resolution before the frame is begun, in long strides through clear air;
+  laid over the sky only, by a triangle at the far plane (or at `CompositeDistance`).
+
 ## How it works
 
 **The gas** (`Runtime/Resources/BillowGas.compute`). A box of air round the viewer, 24 × 12 × 24 m by default. The

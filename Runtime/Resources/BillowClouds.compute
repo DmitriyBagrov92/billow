@@ -1,0 +1,184 @@
+// Billow clouds — the work done off the picture.
+//
+// ShapeNoise, DetailNoise: the two tiling noises the clouds are cut from, made once.
+// Weather: the map of where there is cloud and of what kind; drifts in time, so clouds form and dissolve.
+// Shadow: how much sunlight gets through the clouds, per texel of a map seen from the sun (the sun's cookie).
+#pragma kernel ShapeNoise
+#pragma kernel DetailNoise
+#pragma kernel Weather
+#pragma kernel Shadow
+
+#include "BillowCloudsCommon.hlsl"
+
+RWTexture3D<float4> _NoiseOut;
+RWTexture2D<float4> _WeatherOut;
+RWTexture2D<float4> _ShadowOut;   // rgb = a = sunlight let through
+int _NoiseSize;
+int _WeatherSize;
+float _WeatherSizeMetres;
+float _Cover, _Storm, _Evolve, _WeatherScale, _Time;
+int _ShadowSize;
+float4x4 _ShadowLightToWorld;
+float _ShadowMetres;
+float2 _ShadowOffset;
+float3 _SunDir;
+float _ShadowStrength;
+float4 _Occluder;      // a body high in the sky that also shades the ground: xyz centre, w radius (0 = none)
+
+// ---------------------------------------------------------------- tiling noise
+
+uint3 Pcg3(uint3 v)
+{
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return v;
+}
+
+float3 Rand3(int3 c) { return float3(Pcg3(asuint(c))) / 4294967295.0; }
+
+// (no integer modulus: slow on Metal, and negative cells must wrap upwards)
+int3 Wrap(int3 c, int period) { return c - period * (int3)floor((float3)c / period); }
+
+float Perlin(float3 p, int period)
+{
+    int3 i = (int3)floor(p);
+    float3 f = frac(p);
+    float3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float r = 0;
+    float n[8];
+    [unroll] for (int k = 0; k < 8; k++)
+    {
+        int3 o = int3(k & 1, (k >> 1) & 1, k >> 2);
+        float3 g = normalize(Rand3(Wrap(i + o, period)) * 2.0 - 1.0);
+        n[k] = dot(g, f - o);
+    }
+    float x00 = lerp(n[0], n[1], u.x), x10 = lerp(n[2], n[3], u.x);
+    float x01 = lerp(n[4], n[5], u.x), x11 = lerp(n[6], n[7], u.x);
+    return lerp(lerp(x00, x10, u.y), lerp(x01, x11, u.y), u.z) * 0.5 + 0.5;
+}
+
+// Distance to the nearest feature point (cells of size 1, wrapping every `period` cells), 0..~1.
+float Worley(float3 p, int period)
+{
+    int3 i = (int3)floor(p);
+    float3 f = frac(p);
+    float best = 1.0;
+    [unroll] for (int z = -1; z <= 1; z++)
+    [unroll] for (int y = -1; y <= 1; y++)
+    [unroll] for (int x = -1; x <= 1; x++)
+    {
+        int3 o = int3(x, y, z);
+        float3 pt = o + Rand3(Wrap(i + o, period)) - f;
+        best = min(best, dot(pt, pt));
+    }
+    return sqrt(best);
+}
+
+// Billows: 1 - Worley at three octaves.
+float WorleyFbm(float3 uvw, int freq)
+{
+    return (1.0 - Worley(uvw * freq, freq)) * 0.625
+         + (1.0 - Worley(uvw * freq * 2, freq * 2)) * 0.25
+         + (1.0 - Worley(uvw * freq * 4, freq * 4)) * 0.125;
+}
+
+[numthreads(4, 4, 4)]
+void ShapeNoise(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint)_NoiseSize)) return;
+    float3 uvw = (id + 0.5) / _NoiseSize;
+    float perlin = 0, amp = 0.5, total = 0;
+    int freq = 4;
+    [unroll] for (int o = 0; o < 5; o++)
+    {
+        perlin += Perlin(uvw * freq, freq) * amp;
+        total += amp;
+        amp *= 0.5;
+        freq *= 2;
+    }
+    perlin /= total;
+    perlin = saturate(CloudRemap(perlin, 0.25, 0.75, 0.0, 1.0));
+    float w = WorleyFbm(uvw, 4);
+    float pw = CloudRemap(perlin, 0.0, 1.0, w, 1.0);
+    _NoiseOut[id] = float4(pw, WorleyFbm(uvw, 8), WorleyFbm(uvw, 16), WorleyFbm(uvw, 32));
+}
+
+[numthreads(4, 4, 4)]
+void DetailNoise(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint)_NoiseSize)) return;
+    float3 uvw = (id + 0.5) / _NoiseSize;
+    _NoiseOut[id] = float4(WorleyFbm(uvw, 2), WorleyFbm(uvw, 4), WorleyFbm(uvw, 8), 1);
+}
+
+// ---------------------------------------------------------------- weather
+
+float Fbm3(float3 p)
+{
+    float s = 0, a = 0.5, t = 0;
+    [unroll] for (int o = 0; o < 4; o++)
+    {
+        s += Perlin(p, 4096) * a;
+        t += a;
+        a *= 0.5;
+        p = p * 2.02 + 17.3;
+    }
+    return s / t;
+}
+
+[numthreads(8, 8, 1)]
+void Weather(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint)_WeatherSize)) return;
+    // the weather map lives in the clouds' own frame (the wind carries it): world = cloud + offset
+    float2 xz = _CloudWeatherRect.xy + (id.xy + 0.5) / _WeatherSize * _WeatherSizeMetres;
+    float t = _Time * _Evolve;
+    float n = Fbm3(float3(xz / _WeatherScale, t));
+    n = saturate(CloudRemap(n, 0.3, 0.7, 0.0, 1.0));
+    // the noise bunches round its middle: this threshold makes the share of sky under cloud about _Cover
+    float c = saturate(0.45 + (_Cover - 0.47) / 2.3);
+    float cover = saturate(CloudRemap(n, 1.0 - c - 0.05, 1.0 - c + 0.15, 0.0, 1.0)) * 0.85;
+    // a closed sky: from 0.85 cover up, every gap fills
+    cover = max(cover, saturate((_Cover - 0.85) / 0.15) * (0.85 + 0.15 * n));
+    float k = Fbm3(float3(xz / (_WeatherScale * 0.6) + 31.7, t * 0.7));
+    float kind = saturate(lerp(0.3, 0.75, k) + _Storm * 0.7 * cover);
+    _WeatherOut[id.xy] = float4(cover, kind, _Storm * cover, 1);
+}
+
+// ---------------------------------------------------------------- the shadow on the ground
+
+// Sunlight past the occluder along the line from g toward the sun: a soft-edged disc of shadow.
+float OccluderLight(float3 g, float3 sun)
+{
+    float3 to = _Occluder.xyz - g;
+    float along = dot(to, sun);
+    float miss = length(to - sun * along);
+    float lit = lerp(0.03, 1.0, smoothstep(_Occluder.w * 0.85, _Occluder.w * 1.1, miss));
+    return (_Occluder.w > 0.0 && along > 0.0) ? lit : 1.0;
+}
+
+[numthreads(8, 8, 1)]
+void Shadow(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint)_ShadowSize)) return;
+    float2 uv = (id.xy + 0.5) / _ShadowSize;
+    // URP's main-light cookie: uv = (light-space xy - offset) / size + 0.5
+    float2 local = (uv - 0.5) * _ShadowMetres + _ShadowOffset;
+    float3 p0 = mul(_ShadowLightToWorld, float4(local, 0, 1)).xyz;
+    float3 sun = normalize(_SunDir);
+    float up = max(sun.y, 0.01);
+    // the point where this line of sunlight meets the ground, then up the line through the layer
+    float3 g = p0 + sun * ((_CloudGround - p0.y) / up);
+    float2 span = CloudLayerSpan(g, sun, 80000.0);
+    float len = max(span.y - span.x, 0.0);
+    const int N = 24;
+    float dt = len / N;
+    float depth = 0.0;
+    [loop] for (int i = 0; i < N; i++)
+        depth += CloudAt(g + sun * (span.x + dt * (i + 0.5)), g, false) * dt;
+    float through = lerp(1.0, exp(-depth * _CloudDensity * 0.35), _ShadowStrength);
+    // a sun on (or under) the horizon casts no cloud shadow worth the name
+    _ShadowOut[id.xy] = sun.y < 0.01 ? 1.0 : through * OccluderLight(g, sun);
+}

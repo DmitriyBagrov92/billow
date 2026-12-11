@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+- **Clouds** (`BillowClouds`, `BillowCloudsFeature`): a layer of cloud a few kilometres up round a curved Earth, marched
+  like the smoke — at a fraction of the resolution before the picture is begun, laid over the sky after it.
+  - Where there is cloud and what kind comes from a weather map that the wind carries and that drifts in time, so
+    clouds form and dissolve as they pass; `Cover` (0 clear … 1 closed) and `Storm` (towering, dark) set it.
+  - The shape is cut from two tiling noises made on the GPU once (Perlin-Worley billows, Worley wisps at the edges).
+  - Lit by the scene's sun (a short march toward it, with light scattered many times inside: white tops, grey
+    bases) and sky (the ambient probe), lit from inside by `Flash` (lightning).
+  - Their shadow on the ground is the sun's cookie: a map seen from the sun, centred on the camera. A body high in
+    the sky (`Occluder`: a station, a moon) shades the ground with them.
+  - `CompositeDistance`: the clouds also cover things in the sky nearer than the clouds but further than this.
+
 ## 0.2.2
 
 - **Its own test pyramid, run on every push** (`.github/workflows/test.yml`, a self-hosted Mac, `.github/run-tests.sh`;
