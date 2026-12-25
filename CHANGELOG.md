@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1
+
+Smoke out of the picture costs the picture nothing.
+
+- **Smoke behind the camera is not marched**, and asks for no depth prepass (`SmokeVolume.InView`): it goes on being
+  simulated, and is drawn from the first frame it is seen in. What is drawn is the same to the pixel.
+- `BillowClouds` makes no garbage: it allocated three arrays a frame.
+- 53 tests (one new).
+
 ## 0.3.0
 
 - **Clouds** (`BillowClouds`, `BillowCloudsFeature`): a layer of cloud a few kilometres up round a curved Earth, marched

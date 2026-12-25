@@ -151,6 +151,7 @@ smoke), by switching the smoke's drawing and its simulation off in turn within o
 | Scene | Drawing | Simulation |
 |---|---|---|
 | No smoke | 0 | 0 |
+| Smoke behind the camera (since 0.3.1) | 0 | < 0.1 ms |
 | The camera inside a dust cloud | 0.4 ms | < 0.1 ms |
 | A burning oil field | 0.6 ms | < 0.1 ms |
 | A flamethrower's smoke filling the view | 1.2–1.5 ms | < 0.1 ms |

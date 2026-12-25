@@ -211,11 +211,12 @@ namespace Billow
             var sunDir = sun != null ? -sun.transform.forward : Vector3.up;
             var sunColour = sun != null && sun.isActiveAndEnabled ? sun.color.linear * sun.intensity * SunGain : Color.black;
             var probe = RenderSettings.ambientProbe;
-            var dirs = new[] { Vector3.up, Vector3.down };
-            var sky = new Color[2];
-            probe.Evaluate(dirs, sky);
+            var sky = _sky;
+            probe.Evaluate(UpDown, sky);
 
-            foreach (var target in new object[] { _cs, _material })
+            _targets[0] = _cs;
+            _targets[1] = _material;
+            foreach (var target in _targets)
             {
                 Set(target, Id.Ground, Ground); Set(target, Id.Bottom, Bottom); Set(target, Id.Top, Top);
                 Set(target, Id.ShapeScale, ShapeScale); Set(target, Id.DetailScale, DetailScale);
@@ -255,6 +256,10 @@ namespace Billow
             Shadow(sun, sunDir, eye);
             return true;
         }
+
+        private static readonly Vector3[] UpDown = { Vector3.up, Vector3.down };
+        private readonly Color[] _sky = new Color[2];
+        private readonly object[] _targets = new object[2];
 
         private void Shadow(Light sun, Vector3 sunDir, Vector3 eye)
         {

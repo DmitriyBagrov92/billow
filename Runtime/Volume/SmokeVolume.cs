@@ -167,6 +167,16 @@ namespace Billow
             return new Rect(x0, y0, x1 - x0, y1 - y0);
         }
 
+        /// <summary>Whether any of the smoke's box is in front of a camera: smoke behind it is simulated, not marched.</summary>
+        public bool InView(Camera camera)
+        {
+            GeometryUtility.CalculateFrustumPlanes(camera, _planes);
+            var box = new Bounds();
+            box.SetMinMax(_presentLo, _presentHi);
+            return GeometryUtility.TestPlanesAABB(_planes, box);
+        }
+
+        private readonly Plane[] _planes = new Plane[6];
         private ComputeShader _gas;
         private Material _material;
         private MeshRenderer _box;

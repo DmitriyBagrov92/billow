@@ -65,6 +65,28 @@ namespace Billow.Tests
 
         private static readonly Vector3 Middle = new Vector3(0f, 4f, 0f);
 
+        // ---------------------------------------------------------------- smoke nobody sees is not marched
+
+        [Test]
+        public void SmokeIsInView_AheadOrRoundTheCamera_NotBehindOrAsideOfIt()
+        {
+            var camera = _viewer.AddComponent<Camera>();
+            camera.enabled = false;
+            Smoke(Middle, 1f, 0.7f);
+            Assert.IsTrue(_volume.HasSmoke);
+
+            bool Seen(Vector3 from, Vector3 along)
+            {
+                camera.transform.SetPositionAndRotation(from, Quaternion.LookRotation(along));
+                return _volume.InView(camera);
+            }
+
+            Assert.IsTrue(Seen(Middle + Vector3.back * 30f, Vector3.forward), "ahead");
+            Assert.IsTrue(Seen(Middle, Vector3.forward), "the camera is in it");
+            Assert.IsFalse(Seen(Middle + Vector3.back * 30f, Vector3.back), "behind");
+            Assert.IsFalse(Seen(Middle + Vector3.back * 30f, Vector3.right), "aside");
+        }
+
         // ---------------------------------------------------------------- hot smoke rises, cold smoke stays down
 
         [Test]

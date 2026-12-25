@@ -34,6 +34,8 @@ namespace Billow
             SmokeVolume.DrawnByFeature();
             var volume = SmokeVolume.Instance;
             if (volume == null || !volume.HasSmoke) return;
+            // (Smoke behind the camera: no march, and no depth prepass for it either.)
+            if (!volume.InView(renderingData.cameraData.camera)) return;
             _pass.Volume = volume;
             _pass.Downscale = Mathf.Max(1, Downscale);
             _pass.ConfigureInput(ScriptableRenderPassInput.Depth);
